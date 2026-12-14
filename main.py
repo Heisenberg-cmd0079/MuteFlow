@@ -2,11 +2,15 @@ import sys
 import os
 import faulthandler
 import threading
-import time
 
-import pywintypes
-import win32api
-import win32con
+if __name__ == '__main__':
+    if getattr(sys, 'frozen', False):
+        os.chdir(os.path.dirname(os.path.abspath(sys.executable)))
+        if '--worker' not in sys.argv:
+            from utils.SupervisorUtil import supervise
+            supervise()
+            sys.exit(0)
+
 from injector import Injector, singleton
 
 from utils.LoggerUtil import LoggerUtil
@@ -48,10 +52,7 @@ def watch_scanner(thread_util, event, logger):
     以前的版本一旦扫描线程意外退出，进程表面还在（托盘图标正常、菜单能用），
     但实际上再也不会静音任何进程 —— 用户只能靠"游戏没被静音"才发现。
     """
-    while not event.is_set():
-        time.sleep(WATCHDOG_INTERVAL)
-        if event.is_set():
-            break
+    while not event.wait(WATCHDOG_INTERVAL):
         alive = any(t.name == SCANNER_THREAD_NAME and t.is_alive()
                     for t in threading.enumerate())
         if not alive:
@@ -88,12 +89,6 @@ def main():
 
 
 if __name__ == '__main__':
-    if getattr(sys, 'frozen', False):
-        os.chdir(os.path.dirname(os.path.abspath(sys.executable)))
-        if '--worker' not in sys.argv:
-            from utils.SupervisorUtil import supervise
-            supervise()
-            sys.exit(0)
     injector = Injector(configure)
 
     logger = injector.get(LoggerUtil).logger
@@ -110,7 +105,3 @@ if __name__ == '__main__':
         raise
     finally:
         lock_util.remove_lock()
-
-# 打包用
-print(pywintypes)
-# pyinstaller -Fw --add-data "resource/;resource/" -i "resource/mute.ico" -n background_muter.exe main.py

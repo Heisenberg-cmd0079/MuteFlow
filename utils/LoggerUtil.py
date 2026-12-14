@@ -67,7 +67,7 @@ class LoggerUtil:
         if self.max_log_files <= 0 or not os.path.exists(self.log_dir):
             return
 
-        log_files = [f for f in os.listdir(self.log_dir) if f.endswith(".log")]
+        log_files = [f for f in os.listdir(self.log_dir) if len(f)==18 and f[:14].isdigit() and f.endswith(".log")]
         log_files.sort()
 
         if len(log_files) > self.max_log_files:

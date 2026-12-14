@@ -5,6 +5,7 @@ import threading
 
 import pystray
 import win32api
+import win32event
 from PIL import Image
 from injector import singleton, inject
 
@@ -50,11 +51,21 @@ class StrayUtil:
 
     def open_manager(self):
         """呼出进程管理器窗口（左键单击托盘图标也会调用它）。"""
+        # A hidden manager is already listening, so skip launching Python again.
+        try:
+            handle = win32event.OpenEvent(0x0002, False, r'Local\AutoMuteBG.Manager.Show.v5')
+            try:
+                win32event.SetEvent(handle)
+                return
+            finally:
+                win32api.CloseHandle(handle)
+        except win32api.error:
+            pass
         target, base = _manager_path()
         if target is None:
             win32api.MessageBox(
                 0,
-                "同目录下没有找到「进程静音管理.exe」或「muter_gui.py」。\n"
+                "同目录下没有找到「后台静音助手.exe」或「muter_gui.py」。\n"
                 "请把它们和本程序放在同一个文件夹里。",
                 "进程管理器", 0x30
             )
@@ -80,7 +91,7 @@ class StrayUtil:
             icon.visible = True
             if self.setup_msg:
                 icon.notify("程序启动成功，在系统托盘右键菜单中退出")
-            threading.current_thread().setName("StrayRunCallbackThread")
+            threading.current_thread().name = "StrayRunCallbackThread"
             self.logger.info("Stray is running.")
 
         self.logger.info("Starting stray.")

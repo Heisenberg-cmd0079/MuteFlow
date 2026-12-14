@@ -1,5 +1,5 @@
 import threading
-import time
+import psutil
 
 from comtypes import CoInitialize
 from injector import Injector, singleton, inject
@@ -66,8 +66,12 @@ class ThreadUtil:
                     self.workers = [t for t in self.workers if t.is_alive()]
                     self.workers.append(thread)
                     thread.start()
+            except psutil.NoSuchProcess:
+                # Windows can retain an audio session after its process has exited.
+                continue
             except Exception as exc:
-                pid_text = getattr(session, "ProcessId", "?")
+                try: pid_text = session.ProcessId
+                except Exception: pid_text = "?"
                 self.logger.warning(f"Skip audio session (PID {pid_text}): {exc}")
                 continue
 

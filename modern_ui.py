@@ -23,6 +23,33 @@ FRIENDLY = {'mumuplayer.exe':'木木模拟器', 'nemuplayer.exe':'木木模拟�
             'chrome.exe':'Chrome', 'msedge.exe':'Microsoft Edge', 'steam.exe':'Steam',
             'drapline.exe':'DRAPLINE', 'gf2_exilium.exe':'少女前线 2：追放'}
 
+def extract_app_icon(path, size):
+    """Read executable resources off the Tk thread; release every native handle."""
+    import win32gui, win32ui, win32con
+    large = small = []
+    screen = dc = mem = bitmap = previous = None
+    try:
+        large, small = win32gui.ExtractIconEx(path, 0)
+        handles = large or small
+        if not handles:
+            return None
+        screen = win32gui.GetDC(0)
+        dc = win32ui.CreateDCFromHandle(screen)
+        mem = dc.CreateCompatibleDC()
+        bitmap = win32ui.CreateBitmap()
+        bitmap.CreateCompatibleBitmap(dc, size, size)
+        previous = mem.SelectObject(bitmap)
+        mem.FillSolidRect((0, 0, size, size), 0xFFFFFF)
+        win32gui.DrawIconEx(mem.GetSafeHdc(), 0, 0, handles[0], size, size, 0, None, win32con.DI_NORMAL)
+        return Image.frombuffer('RGB', (size, size), bitmap.GetBitmapBits(True), 'raw', 'BGRX', 0, 1).copy()
+    finally:
+        if mem:
+            if previous: mem.SelectObject(previous)
+            mem.DeleteDC()
+        if bitmap: win32gui.DeleteObject(bitmap.GetHandle())
+        if screen: win32gui.ReleaseDC(0, screen)
+        for handle in large + small: win32gui.DestroyIcon(handle)
+
 class SoftButton(tk.Button):
     """Rounded paint with a native button's command, focus and disabled semantics."""
     def __init__(self,parent,text,command,scale,primary=False):
@@ -74,14 +101,24 @@ def volume_text(value):
 def read_rules(path):
     with open(path, encoding='utf-8-sig') as f:
         data = yaml.safe_load(f)
+    return parse_rules(data)
+
+def parse_rules(data):
     if not isinstance(data, dict) or not isinstance(data.get('processes'), dict):
         raise ValueError('配置中的 processes 必须是应用规则列表。')
     defaults = data.get('default', {})
     result = {}
     for name, override in data['processes'].items():
         rule = dict(defaults)
-        if isinstance(override, dict):
+        if override is not None:
+            if not isinstance(override,dict):
+                raise ValueError(f'{name} 的规则格式不正确。')
             rule.update(override)
+        for key in ('fg_volume','bg_volume'):
+            value=rule.get(key)
+            if key=='fg_volume' and value=='auto': continue
+            if type(value) not in (float,int) or not 0<=value<=1:
+                raise ValueError(f'{name} 的 {key} 音量无效。')
         result[name.lower()] = (rule, override is None)
     return result
 
@@ -134,17 +171,27 @@ def build_app(core):
         def __init__(self, root):
             self.root=root; self.core=core
             self.settings=core.load_settings()
-            self.doc=core.ConfigDoc(core.CONFIG_PATH)
-            self.proc_rows=[]; self.selected=set(); self.selected_rule=None
+            self.doc=core.ConfigDoc(core.CONFIG_PATH,empty=True)
+            self.proc_rows=[]; self.selected=set()
             self.messages=queue.Queue(); self.refreshing=False; self.restarting=False
             self.icons={}; self.closed=False; self.current_page='rules'
+            self.icon_requests=queue.Queue(); self.icon_labels={}
+            self._rules_signature=None; self._process_signature=None; self._process_job=None
+            self._rule_job=None
+            self._rule_widgets=[]
+            self._live={}
+            self._hide_job=None
+            self._presenting=False
+            self._show_event=core.win32event.CreateEvent(None,False,False,core.MANAGER_SHOW_EVENT)
+            threading.Thread(target=self._icon_worker,daemon=True,name='ManagerIcons').start()
             self._config_stamp=None
+            self._boot_changed=False
             self.filter_mode=tk.StringVar(value=self.settings.get('filter_mode','window'))
             self.template_var=tk.StringVar(value=self.settings.get('template','standard'))
             self.auto_refresh=tk.BooleanVar(value=self.settings.get('auto_refresh',False))
             self.restart_after_add=tk.BooleanVar(value=self.settings.get('restart_after_add',True))
             self.var_auto_start=tk.BooleanVar(value=self.settings.get('auto_start_muter',True))
-            self.var_boot_autostart=tk.BooleanVar(value=bool(core.boot_autostart_exe()))
+            self.var_boot_autostart=tk.BooleanVar(value=False)
             self.rules_search=tk.StringVar(); self.search_var=tk.StringVar()
             self.rules_search.trace_add('write',lambda *_:self.render_rules())
             self.search_var.trace_add('write',lambda *_:self.render_processes())
@@ -165,7 +212,6 @@ def build_app(core):
             self.rules={}
             self.refresh_entries()
             self.show_page('rules')
-            self.refresh_processes()
             for var in (self.filter_mode,self.template_var,self.auto_refresh,self.restart_after_add,self.var_auto_start):
                 var.trace_add('write',lambda *_:self._save_ui_settings())
             root.bind_all('<MouseWheel>',self._wheel)
@@ -177,6 +223,14 @@ def build_app(core):
             root.after(100,self._poll)
             root.after(700,self._auto_ensure_muter)
             root.after(1500,self._tick)
+
+        def _read_boot_setting(self):
+            def read_boot():
+                import pythoncom
+                pythoncom.CoInitialize()
+                try: self.messages.put(('boot',bool(core.boot_autostart_exe())))
+                finally: pythoncom.CoUninitialize()
+            threading.Thread(target=read_boot,daemon=True,name='ManagerStartupSetting').start()
 
         def s(self,n): return max(1,round(n*self.scale))
         def label(self,parent,text='',size=10,bold=False,color=None,bg=None,**kw):
@@ -230,7 +284,7 @@ def build_app(core):
             self.pages={}
             for key in ('rules','add','settings'):
                 self.pages[key]=tk.Frame(self.content,bg='white')
-            self._build_rules(); self._build_add(); self._build_settings()
+            self._build_rules(); self._build_add()
         def heading(self,parent,title,subtitle,action=None):
             top=tk.Frame(parent,bg='white'); top.pack(fill='x',padx=self.s(26),pady=(self.s(24),self.s(18)))
             if action: self.button(top,action[0],action[1],primary=True).pack(side='right',anchor='n')
@@ -320,6 +374,16 @@ def build_app(core):
             self.label(text,title,10,True).pack(anchor='w'); self.label(text,detail,9,color=COLORS['muted']).pack(anchor='w',pady=(self.s(5),0))
             for label,func in reversed(actions): self.button(f,label,func).pack(side='right',padx=(self.s(8),0))
         def show_page(self,key):
+            if key=='settings' and not hasattr(self,'settings_list'):
+                self._build_settings()
+                self._read_boot_setting()
+            if key!='rules' and self._rule_job is not None:
+                self.root.after_cancel(self._rule_job)
+                self._rule_job=None
+                self._rules_signature=None
+            if key!='add' and self._process_job is not None:
+                self.root.after_cancel(self._process_job); self._process_job=None
+                self._process_signature=None
             for p in self.pages.values(): p.pack_forget()
             self.pages[key].pack(fill='both',expand=True); self.current_page=key
             for k,b in self.nav.items():
@@ -329,7 +393,7 @@ def build_app(core):
                 b.configure(bg=bg,fg=COLORS['blue'] if k==key else COLORS['ink'],image=image,highlightbackground=bg); b.image=image
             if key=='rules': self.render_rules()
             if key=='add': self.render_processes()
-        def active_list(self): return {'rules':self.rule_list,'add':self.process_list,'settings':self.settings_list}[self.current_page]
+        def active_list(self): return getattr(self,{'rules':'rule_list','add':'process_list','settings':'settings_list'}[self.current_page])
         def focus_search(self):
             if self.current_page=='rules': self.rules_entry.focus_set()
             elif self.current_page=='add': self.add_entry.focus_set()
@@ -342,35 +406,37 @@ def build_app(core):
         def app_icon(self,name,path=''):
             key=(name.lower(),path)
             if key in self.icons: return self.icons[key]
-            size=self.s(38); im=None
-            if path and os.path.isfile(path):
-                try:
-                    import win32gui, win32ui, win32con
-                    large,small=win32gui.ExtractIconEx(path,0)
-                    handle=(large or small)[0]
-                    dc=win32ui.CreateDCFromHandle(win32gui.GetDC(0)); mem=dc.CreateCompatibleDC()
-                    bitmap=win32ui.CreateBitmap(); bitmap.CreateCompatibleBitmap(dc,size,size); mem.SelectObject(bitmap)
-                    mem.FillSolidRect((0,0,size,size),0xFFFFFF)
-                    win32gui.DrawIconEx(mem.GetSafeHdc(),0,0,handle,size,size,0,None,win32con.DI_NORMAL)
-                    im=Image.frombuffer('RGB',(size,size),bitmap.GetBitmapBits(True),'raw','BGRX',0,1).copy()
-                    win32gui.DeleteObject(bitmap.GetHandle()); mem.DeleteDC()
-                    win32gui.ReleaseDC(0,dc.GetSafeHdc())
-                    for h in large+small: win32gui.DestroyIcon(h)
-                except Exception: im=None
-            if im is None:
-                im=Image.new('RGBA',(size*3,size*3),'white'); d=ImageDraw.Draw(im)
-                palette=['#326BE6','#5B76A8','#277C85','#7657A5','#A16D40']
-                color=palette[sum(ord(x) for x in name)%len(palette)]
-                d.rounded_rectangle((0,0,size*3-1,size*3-1),radius=size//2,fill=color)
-                try: font=ImageFont.truetype(os.path.join(os.environ.get('WINDIR',r'C:\Windows'),'Fonts','segoeuib.ttf'),size*2)
-                except Exception: font=ImageFont.load_default()
-                letter=next((c.upper() for c in name if c.isascii() and c.isalnum()),'A')
-                d.text((size*1.5,size*1.4),letter,font=font,fill='white',anchor='mm')
-                im=im.resize((size,size),Image.Resampling.LANCZOS)
+            size=self.s(38)
+            if path:
+                self.icon_requests.put((key,path,size))
+            im=Image.new('RGBA',(size*3,size*3),'white'); d=ImageDraw.Draw(im)
+            palette=['#326BE6','#5B76A8','#277C85','#7657A5','#A16D40']
+            color=palette[sum(ord(x) for x in name)%len(palette)]
+            d.rounded_rectangle((0,0,size*3-1,size*3-1),radius=size//2,fill=color)
+            if not hasattr(self,'icon_font'):
+                try: self.icon_font=ImageFont.truetype(os.path.join(os.environ.get('WINDIR',r'C:\Windows'),'Fonts','segoeuib.ttf'),size*2)
+                except OSError: self.icon_font=ImageFont.load_default()
+            font=self.icon_font
+            letter=next((c.upper() for c in name if c.isascii() and c.isalnum()),'A')
+            d.text((size*1.5,size*1.4),letter,font=font,fill='white',anchor='mm')
+            im=im.resize((size,size),Image.Resampling.LANCZOS)
             photo=ImageTk.PhotoImage(im); self.icons[key]=photo; return photo
+        def _icon_worker(self):
+            while True:
+                request=self.icon_requests.get()
+                if request is None: return
+                key,path,size=request
+                try: im=extract_app_icon(path,size)
+                except Exception: im=None
+                if not self.closed and im is not None: self.messages.put(('icon',(key,im)))
         def app_identity(self,parent,name,path='',titles=(),bg='white'):
             f=tk.Frame(parent,bg=bg)
-            icon=self.app_icon(name,path); tk.Label(f,image=icon,bg=bg).pack(side='left',padx=(0,self.s(12)))
+            icon=self.app_icon(name,path); label=tk.Label(f,image=icon,bg=bg)
+            label.pack(side='left',padx=(0,self.s(12)))
+            f.icon_label=label
+            label.icon_key=(name.lower(),path)
+            self.icon_labels.setdefault(label.icon_key,set()).add(label)
+            label.bind('<Destroy>',lambda e:self.icon_labels[label.icon_key].discard(label))
             text=tk.Frame(f,bg=bg); text.pack(side='left',fill='x',expand=True)
             title=self.label(text,display_name(name,titles),10,True,bg=bg,wraplength=self.s(230),justify='left',cursor='hand2')
             title.pack(anchor='w'); title.bind('<Button-1>',lambda e:self.show_details(name,path))
@@ -380,39 +446,81 @@ def build_app(core):
             return f
         def refresh_entries(self):
             try:
-                candidate=core.ConfigDoc(core.CONFIG_PATH); rules=read_rules(core.CONFIG_PATH)
+                candidate=core.ConfigDoc(core.CONFIG_PATH)
+                rules=parse_rules(yaml.safe_load("\n".join(candidate.lines)))
                 self.doc=candidate; self.rules=rules
-                self._config_stamp=os.stat(core.CONFIG_PATH).st_mtime_ns
+                self._config_stamp=candidate.stamp
                 self.render_rules(); self.render_processes()
-            except Exception as exc: self.toast('读取配置失败：'+str(exc),error=True)
+                return True
+            except Exception as exc:
+                self.toast('读取配置失败：'+str(exc),error=True)
+                return False
         def render_rules(self):
             if not hasattr(self,'rule_list'): return
-            self.rule_list.clear(); kw=self.rules_search.get().strip().lower(); count=0
-            live={r['name'].lower():r for r in self.proc_rows}; duplicates={n.lower() for n in self.doc.duplicates()}
-            for entry in self.doc.entries:
-                name=entry.name; friendly=display_name(name)
-                if kw and kw not in (name+' '+friendly).lower(): continue
-                count+=1; row=tk.Frame(self.rule_list.body,bg='white'); row.pack(fill='x')
-                self._rule_columns(row)
-                proc=live.get(name.lower(),{}); identity=self.app_identity(row,name,proc.get('path',''))
-                identity.grid(row=0,column=0,sticky='ew',padx=self.s(14),pady=self.s(14))
-                rule,is_default=self.rules.get(name.lower(),({},False))
-                foreground=tk.Frame(row,bg='white'); foreground.grid(row=0,column=1,sticky='w',padx=self.s(14))
-                fg=rule.get('fg_volume'); text=volume_text(fg)
-                self.label(foreground,text,10,color=COLORS['blue'] if fg=='auto' else COLORS['ink'],
-                           bg=COLORS['selected'] if fg=='auto' else 'white',padx=self.s(6),pady=self.s(3)).pack(anchor='w')
-                if is_default: self.label(foreground,'使用全局设置',8,color=COLORS['muted']).pack(anchor='w',pady=(self.s(3),0))
-                self.label(row,volume_text(rule.get('bg_volume')),10,padx=self.s(14)).grid(row=0,column=2,sticky='w')
-                actions=tk.Frame(row,bg='white'); actions.grid(row=0,column=3,sticky='w',padx=self.s(6))
-                self.button(actions,'编辑',lambda n=name:self.edit_rule(n),quiet=True).pack(side='left')
-                self.button(actions,'移除',lambda n=name:self.remove_rules([n]),danger=True,quiet=True).pack(side='left')
-                if name.lower() in duplicates or (proc and proc['name']!=name):
-                    self.label(row,'重复条目或大小写不一致，请到设置页检查配置。',9,color=COLORS['red']).grid(row=1,column=0,columnspan=4,sticky='w',padx=self.s(14),pady=(0,self.s(8)))
-                tk.Frame(self.rule_list.body,bg=COLORS['border'],height=1).pack(fill='x')
+            if self.current_page!='rules': return
+            signature=(self.rules_search.get(),repr(self.rules),tuple(e.name for e in self.doc.entries))
+            if signature==self._rules_signature: return
+            self._rules_signature=signature
+            if self._rule_job is not None:
+                self.root.after_cancel(self._rule_job)
+                self._rule_job=None
+            self.rule_list.clear()
+            self._rule_widgets.clear()
+            kw=self.rules_search.get().strip().lower()
+            names=[e.name for e in self.doc.entries if not kw or kw in (e.name+' '+display_name(e.name)).lower()]
+            count=len(names)
+            duplicates={n.lower() for n in self.doc.duplicates()}
+            pending=iter(names)
+            def batch(limit=4):
+                self._rule_job=None
+                if self.closed: return
+                for _ in range(limit):
+                    name=next(pending,None)
+                    if name is None: return
+                    self._rule_row(name,duplicates)
+                if len(self._rule_widgets)<count:
+                    self._rule_job=self.root.after(15,batch)
+            batch(7)
             if not count:
                 self.label(self.rule_list.body,'没有匹配的规则' if kw else '还没有静音规则',14,True).pack(anchor='w',padx=self.s(24),pady=(self.s(36),self.s(8)))
                 self.label(self.rule_list.body,'试试其他关键词。' if kw else '点击“添加应用”，选择要在后台静音的应用。',10,color=COLORS['muted']).pack(anchor='w',padx=self.s(24))
             self.rule_count.configure(text=f'共 {len(self.doc.entries)} 条规则'+(f'，找到 {count} 条' if kw else ''))
+
+        def _rule_row(self,name,duplicates):
+            row=tk.Frame(self.rule_list.body,bg='white'); row.pack(fill='x')
+            self._rule_columns(row)
+            proc=self._live.get(name.lower(),{}); identity=self.app_identity(row,name,proc.get('path',''))
+            identity.grid(row=0,column=0,sticky='ew',padx=self.s(14),pady=self.s(14))
+            rule,is_default=self.rules.get(name.lower(),({},False))
+            foreground=tk.Frame(row,bg='white'); foreground.grid(row=0,column=1,sticky='w',padx=self.s(14))
+            fg=rule.get('fg_volume'); text=volume_text(fg)
+            self.label(foreground,text,10,color=COLORS['blue'] if fg=='auto' else COLORS['ink'],
+                       bg=COLORS['selected'] if fg=='auto' else 'white',padx=self.s(6),pady=self.s(3)).pack(anchor='w')
+            if is_default: self.label(foreground,'使用全局设置',8,color=COLORS['muted']).pack(anchor='w',pady=(self.s(3),0))
+            self.label(row,volume_text(rule.get('bg_volume')),10,padx=self.s(14)).grid(row=0,column=2,sticky='w')
+            actions=tk.Frame(row,bg='white'); actions.grid(row=0,column=3,sticky='w',padx=self.s(6))
+            self.button(actions,'编辑',lambda n=name:self.edit_rule(n),quiet=True).pack(side='left')
+            self.button(actions,'移除',lambda n=name:self.remove_rules([n]),danger=True,quiet=True).pack(side='left')
+            self._rule_widgets.append((name,identity,name.lower() in duplicates))
+            self._sync_rule(*self._rule_widgets[-1])
+            tk.Frame(self.rule_list.body,bg=COLORS['border'],height=1).pack(fill='x')
+        def _sync_rule(self,name,identity,duplicate):
+            proc=self._live.get(name.lower(),{})
+            key=(name.lower(),proc.get('path',''))
+            label=identity.icon_label
+            if label.icon_key!=key:
+                self.icon_labels[label.icon_key].discard(label)
+                label.icon_key=key
+                self.icon_labels.setdefault(key,set()).add(label)
+                label.configure(image=self.app_icon(name,key[1]))
+            if duplicate or (proc and proc['name']!=name):
+                if not hasattr(identity,'warning'):
+                    identity.warning=self.label(identity.master,'重复条目或大小写不一致，请到设置页检查配置。',9,color=COLORS['red'])
+                    identity.warning.grid(row=1,column=0,columnspan=4,sticky='w',padx=self.s(14),pady=(0,self.s(8)))
+            elif hasattr(identity,'warning'):
+                identity.warning.destroy()
+                del identity.warning
+
         def visible_processes(self):
             kw=self.search_var.get().strip().lower(); mode=self.filter_mode.get(); result=[]
             names=self.doc.names_lower()
@@ -426,9 +534,30 @@ def build_app(core):
             return result
         def render_processes(self):
             if not hasattr(self,'process_list'): return
+            if self.current_page!='add': return
+            signature=(self.search_var.get(),self.filter_mode.get(),repr(self.proc_rows),tuple(sorted(self.doc.names_lower())),
+                       tuple(sorted(self.selected)),self.refreshing)
+            if signature==self._process_signature: return
+            self._process_signature=signature
+            if self._process_job is not None:
+                self.root.after_cancel(self._process_job); self._process_job=None
             self.process_list.clear(); self.process_frames={}; names=self.doc.names_lower(); rows=self.visible_processes()
             self.selected.difference_update(names); self.process_vars={}
-            for proc in rows:
+            pending=iter(rows)
+            def batch():
+                self._process_job=None
+                if self.closed: return
+                for _ in range(4):
+                    proc=next(pending,None)
+                    if proc is None: return
+                    self._process_row(proc,names)
+                self._process_job=self.root.after(8,batch)
+            batch()
+            if not rows:
+                self.label(self.process_list.body,'正在读取应用…' if self.refreshing else '没有匹配的应用',13,True).pack(anchor='w',padx=self.s(24),pady=(self.s(34),self.s(8)))
+                self.label(self.process_list.body,'试试“全部进程”，或手动输入进程名。',10,color=COLORS['muted']).pack(anchor='w',padx=self.s(24))
+            self.update_selection()
+        def _process_row(self,proc,names):
                 name=proc['name']; key=name.lower(); added=key in names
                 bg=COLORS['soft'] if added else (COLORS['selected'] if key in self.selected else 'white')
                 row=tk.Frame(self.process_list.body,bg=bg); row.pack(fill='x')
@@ -439,10 +568,6 @@ def build_app(core):
                 self.app_identity(row,name,proc['path'],proc['titles'],bg).pack(side='left',fill='x',expand=True,pady=self.s(13))
                 self.label(row,'已添加' if added else '未添加',9,color=COLORS['muted'],bg=bg).pack(side='right',padx=self.s(22))
                 tk.Frame(self.process_list.body,bg=COLORS['border'],height=1).pack(fill='x')
-            if not rows:
-                self.label(self.process_list.body,'正在读取应用…' if self.refreshing else '没有匹配的应用',13,True).pack(anchor='w',padx=self.s(24),pady=(self.s(34),self.s(8)))
-                self.label(self.process_list.body,'试试“全部进程”，或手动输入进程名。',10,color=COLORS['muted']).pack(anchor='w',padx=self.s(24))
-            self.update_selection()
         def toggle_process(self,key,value):
             if value: self.selected.add(key)
             else: self.selected.discard(key)
@@ -468,20 +593,33 @@ def build_app(core):
         def refresh_processes(self):
             if self.refreshing: return
             self.refreshing=True; self.refresh_button.configure(text='读取中…',state='disabled')
+            self._last_refresh=time.monotonic()
             def job():
-                try: self.messages.put(('processes',core.collect_processes()))
+                try:
+                    self.messages.put(('processes',core.collect_processes()))
                 except Exception as exc: self.messages.put(('process_error',str(exc)))
             threading.Thread(target=job,daemon=True,name='ManagerProcessScan').start()
         def _poll(self):
             if self.closed: return
+            if core.win32event.WaitForSingleObject(self._show_event,0)==0:
+                self.present_window()
             try:
-                while True:
+                deadline=time.monotonic()+.008
+                while time.monotonic()<deadline:
                     kind,data=self.messages.get_nowait()
-                    if kind=='processes':
-                        self.proc_rows=data; live={r['name'].lower() for r in data}
-                        self.selected.intersection_update(live)
-                        self.refreshing=False; self.refresh_button.configure(text='刷新',state='normal')
-                        self.render_processes(); self.render_rules()
+                    if kind=='icon':
+                        key,im=data; photo=ImageTk.PhotoImage(im); self.icons[key]=photo
+                        for label in tuple(self.icon_labels.get(key,())):
+                            if label.winfo_exists(): label.configure(image=photo)
+                    elif kind=='boot' and not self._boot_changed: self.var_boot_autostart.set(data)
+                    elif kind=='processes':
+                        self.proc_rows=data
+                        self._live={r['name'].lower():r for r in data}
+                        self.selected.intersection_update(self._live)
+                        self.refreshing=False
+                        self.refresh_button.configure(text='刷新',state='normal')
+                        self.render_processes()
+                        for item in self._rule_widgets: self._sync_rule(*item)
                     elif kind=='process_error':
                         self.refreshing=False; self.refresh_button.configure(text='刷新',state='normal'); self.toast('读取应用失败：'+data,error=True)
                     elif kind=='service':
@@ -489,19 +627,23 @@ def build_app(core):
                     elif kind=='service_error':
                         self.restarting=False; self.toast(data,error=True); self._update_service()
             except queue.Empty: pass
-            self.root.after(120,self._poll)
+            except Exception:
+                import logging
+                logging.getLogger('muter.manager').exception('处理后台消息失败')
+            finally:
+                if not self.closed: self.root.after(40,self._poll)
         def toast(self,text,error=False):
             bg='#FFF2F2' if error else COLORS['success']; color=COLORS['red'] if error else COLORS['green']
-            for label in (self.notice,self.add_notice,self.settings_notice): label.configure(text=text,bg=bg,fg=color)
+            for label in (self.notice,self.add_notice,getattr(self,'settings_notice',None)):
+                if label is not None: label.configure(text=text,bg=bg,fg=color)
         def _template(self): return dict(core.TEMPLATE_STANDARD if self.template_var.get()=='standard' else core.TEMPLATE_DEFAULT)
         def add_selected(self):
             names=[r['name'] for r in self.proc_rows if r['name'].lower() in self.selected]
             if names: self._add_names(names)
         def _add_names(self,names):
             try:
-                self.doc=core.ConfigDoc(core.CONFIG_PATH); self.doc.backup(); added=[]
-                for name in names:
-                    if self.doc.add(name,self._template()): added.append(name)
+                self.doc=core.ConfigDoc(core.CONFIG_PATH); self.doc.backup()
+                added=self.doc.add_many(names,self._template())
                 self.selected.difference_update(n.lower() for n in added)
                 self.refresh_entries()
                 self.toast(f'已添加 {len(added)} 个应用。'+self.apply_changes(bool(added)) if added else '这些应用已在规则中。')
@@ -545,6 +687,7 @@ def build_app(core):
             entry.bind('<Return>',lambda e:save())
         def show_details(self,name,path):
             proc=next((r for r in self.proc_rows if r['name'].lower()==name.lower()),None)
+            path=proc['path'] if proc else ''
             win=self.dialog('应用详情',560); body=win.body
             self.label(body,display_name(name),16,True).pack(anchor='w')
             self.label(body,name,9,color=COLORS['muted']).pack(anchor='w',pady=(self.s(6),self.s(18)))
@@ -567,7 +710,7 @@ def build_app(core):
                 fg=fg.strip(); bg=bg.strip()
                 if fg!='auto' and not 0<=float(fg)<=1: raise ValueError('前台音量请填写 auto 或 0～1。')
                 if not 0<=float(bg)<=1: raise ValueError('后台音量请填写 0～1。')
-                template=dict(mode='standard',fg_volume=fg,bg_volume=bg,easing='null')
+                template=dict(mode='standard',fg_volume=fg if fg=='auto' else float(fg),bg_volume=float(bg),easing='null')
             doc=core.ConfigDoc(core.CONFIG_PATH); doc.backup()
             if not doc.update(name,template): raise ValueError('这条规则已被移除，请刷新列表。')
             self.refresh_entries(); self.toast('规则已更新。'+self.apply_changes(True))
@@ -633,9 +776,13 @@ def build_app(core):
             self.service_dot.delete('all'); self.service_dot.create_oval(1,1,self.s(9),self.s(9),fill=color,outline=color)
         def _tick(self):
             if self.closed: return
+            if self.root.state()=='withdrawn':
+                if not self.restarting and not self.muter_running(): self.shutdown(); return
+                self.root.after(1500,self._tick); return
             self._update_service()
             try:
-                if os.stat(core.CONFIG_PATH).st_mtime_ns!=self._config_stamp: self.refresh_entries(); self.toast('配置已更新，自动生效。')
+                if os.stat(core.CONFIG_PATH).st_mtime_ns!=self._config_stamp and self.refresh_entries():
+                    self.toast('配置已更新，自动生效。')
             except OSError: pass
             if self.auto_refresh.get() and time.monotonic()-getattr(self,'_last_refresh',0)>=5:
                 self.refresh_processes(); self._last_refresh=time.monotonic()
@@ -646,7 +793,9 @@ def build_app(core):
         def toggle_boot(self):
             enabled=self.var_boot_autostart.get(); exe=core.find_muter_exe()
             if enabled and not exe: self.var_boot_autostart.set(False); self.toast('没有找到静音服务。',error=True); return
-            if core.set_boot_autostart(exe if enabled else None): self.toast('已开启开机自动启动。' if enabled else '已关闭开机自动启动。')
+            if core.set_boot_autostart(exe if enabled else None):
+                self._boot_changed=True
+                self.toast('已开启开机自动启动。' if enabled else '已关闭开机自动启动。')
             else: self.var_boot_autostart.set(not enabled); self.toast('开机启动设置失败，请重试。',error=True)
         def do_backup(self):
             self.doc=core.ConfigDoc(core.CONFIG_PATH)
@@ -667,7 +816,8 @@ def build_app(core):
             try: os.startfile(core.CONFIG_PATH)
             except Exception as exc: self.toast('打开配置失败：'+str(exc),error=True)
         def health_check(self):
-            self.refresh_entries(); live={r['name'].lower():r['name'] for r in self.proc_rows}
+            if not self.refresh_entries(): return
+            live={r['name'].lower():r['name'] for r in self.proc_rows}
             mismatches=[(e.name,live[e.name.lower()]) for e in self.doc.entries if e.name.lower() in live and e.name!=live[e.name.lower()]]
             duplicates=self.doc.duplicates()
             if not mismatches and not duplicates: self.toast('未发现重复条目或大小写问题。'); return
@@ -679,5 +829,42 @@ def build_app(core):
                 self.refresh_entries(); self.toast('大小写已修正。'+self.apply_changes(True))
             elif duplicates: self.toast('发现重复条目，请在规则页移除重复规则。',error=True)
         def close(self):
-            self.closed=True; self.root.destroy()
+            self.root.withdraw()
+            self.root.attributes('-alpha',0.0)
+            if self._hide_job is not None: self.root.after_cancel(self._hide_job)
+            self._hide_job=self.root.after(600000,self.shutdown)
+        def present_window(self):
+            if self.closed or self._presenting: return
+            if self.root.state()=='normal' and float(self.root.attributes('-alpha'))==1.0:
+                self.root.lift(); self.root.focus_force(); return
+            self._presenting=True
+            reopening=self._hide_job is not None
+            if self._hide_job is not None:
+                self.root.after_cancel(self._hide_job); self._hide_job=None
+            self.root.attributes('-alpha',0.0)
+            self.root.deiconify()
+            def reveal():
+                if self.closed: return
+                self.root.update_idletasks()
+                self._paint_window()
+                self.root.attributes('-alpha',1.0)
+                self.root.lift(); self.root.focus_force()
+                self._presenting=False
+                if reopening:
+                    self.root.after(150,lambda:(self.refresh_entries(),self.refresh_processes()))
+                else:
+                    self.root.after_idle(self.refresh_processes)
+            self.root.after_idle(reveal)
+        def _paint_window(self):
+            import win32gui,win32con
+            hwnd=win32gui.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            win32gui.RedrawWindow(hwnd,None,None,win32con.RDW_INVALIDATE|win32con.RDW_ERASE|
+                                 win32con.RDW_ALLCHILDREN|win32con.RDW_UPDATENOW)
+        def shutdown(self):
+            if self.closed: return
+            self.closed=True; self.icon_requests.put(None)
+            core.win32api.CloseHandle(self._show_event)
+            for job in self.root.tk.splitlist(self.root.tk.call('after','info')):
+                self.root.after_cancel(job)
+            self.root.destroy()
     return App

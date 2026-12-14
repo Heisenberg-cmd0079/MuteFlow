@@ -29,12 +29,14 @@ class ConfigUtil:
     def _read(self):
         if not os.path.exists(self.config_file):
             shutil.copy2(self.default_config_path, self.config_file)
-        with open(self.config_file, "r", encoding="utf-8") as f:
-            self.config = yaml.safe_load(f)
-        self._verify()
-        self.validate(self.config)
-        with open(self.config_file, 'rb') as f:
-            self._digest = hashlib.sha256(f.read()).digest()
+        with open(self.default_config_path, encoding="utf-8") as f:
+            self.default_config = yaml.safe_load(f)
+        with open(self.config_file, "rb") as f:
+            raw = f.read()
+        candidate = yaml.safe_load(raw.decode("utf-8-sig"))
+        self.validate(candidate)
+        self.config = candidate
+        self._digest = hashlib.sha256(raw).digest()
 
     def reload_if_changed(self):
         """Publish a fully validated snapshot; never reset a live user's file."""
@@ -100,29 +102,6 @@ class ConfigUtil:
     def has_process(self, name):
         with self._mutex:
             return name in self.config['processes']
-
-    def _verify(self):
-        with open(self.default_config_path, "r", encoding="utf-8") as f:
-            self.default_config = yaml.safe_load(f)
-        try:
-            self._verify_consistency(self.config["setting"], self.default_config["setting"])
-            self._verify_consistency(self.config["default"], self.default_config["default"])
-        except KeyError:
-            self._reset()
-
-    def _verify_consistency(self, target_config, reference_config):
-        for key in reference_config:
-            if key not in target_config:
-                self._reset()
-            if isinstance(reference_config[key], dict) and isinstance(target_config[key], dict):
-                self._verify_consistency(target_config[key], reference_config[key])
-
-    def _reset(self):
-        if os.path.exists(self.config_file):
-            shutil.move(self.config_file, "backup_" + self.config_file)
-        shutil.copy2(self.default_config_path, self.config_file)
-        raise CustomException(f"Configuration file verification failed. {self.config_file} has been reset. "
-                              f"Please modify and run the program again.")
 
     def get_by_process(self, process_name):
         def merge_configs(parent_config, child_config):

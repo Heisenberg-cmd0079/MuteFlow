@@ -28,7 +28,7 @@ class AudioUtil:
         self.config_util = config_util
         self.process_name = session.Process.name()
         self.raw_config = config_util.get_by_process(self.process_name)
-        self.config = config_util.get_by_process(session.Process.name())
+        self.config = dict(self.raw_config)
         self.event = event
         self.logger = logger
 
@@ -99,18 +99,12 @@ class AudioUtil:
                 no_easing(cur_volume)
                 time.sleep(self.config["easing"]["duration"] / self.config["easing"]["steps"])
 
-        def stop_easing():
-            if self.easing_thread is not None and self.easing_thread.is_alive():
-                self.stop_easing_thread = True
-                self.easing_thread.join()
-                self.stop_easing_thread = False
-
         if self.last_target_volume != volume:
             self.last_target_volume = volume
             if self.config["easing"] is None or self.last_volume is None:
                 no_easing()
             else:
-                stop_easing()
+                self.stop_easing()
                 self.easing_thread = threading.Thread(
                     target=easing,
                     args=(lambda: self.stop_easing_thread,),

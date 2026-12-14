@@ -1,4 +1,3 @@
-import hashlib
 import os
 import tempfile
 import tkinter as tk
@@ -30,12 +29,12 @@ class ModernUITests(unittest.TestCase):
         self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.path=os.path.join(self.tmp.name,'config.yaml')
         with open(self.path,'w',encoding='utf-8') as f:f.write(CONFIG)
-        self.patches=[patch.object(core,'CONFIG_PATH',self.path),patch.object(core,'BACKUP_DIR',os.path.join(self.tmp.name,'backups')),
+        self.patches=[patch.object(core,"MANAGER_SHOW_EVENT",None),patch.object(core,'CONFIG_PATH',self.path),patch.object(core,'BACKUP_DIR',os.path.join(self.tmp.name,'backups')),
                       patch.object(core,'SETTINGS_PATH',os.path.join(self.tmp.name,'settings.json')),
                       patch.object(core,'is_running',return_value=True),patch.object(core,'collect_processes',return_value=[])]
         for p in self.patches: p.start(); self.addCleanup(p.stop)
         self.root=tk.Tk(); self.root.withdraw(); self.app=core.App(self.root)
-        self.addCleanup(self.app.close)
+        self.addCleanup(self.app.shutdown)
         self.app.proc_rows=[dict(name=n,pids=[1,2],titles=['Test'],mem=100,path='',system=False,has_window=True)
                             for n in ('Existing.exe','NewGame.exe','OtherGame.exe')]
         self.app.render_processes()
@@ -66,6 +65,56 @@ class ModernUITests(unittest.TestCase):
         self.assertEqual([p['name'] for p in self.app.visible_processes()],['NewGame.exe'])
         self.app.rules_search.set('nothing')
         self.assertIn('找到 0 条',self.app.rule_count.cget('text'))
+
+    def test_empty_rules_roundtrip(self):
+        self.app.remove_rules(['Existing.exe'],confirm=False)
+        with open(self.path,encoding='utf8') as f:
+            self.assertEqual(yaml.safe_load(f)['processes'],{})
+        self.app._add_names(['!Demo.exe','Game #1.exe'])
+        with open(self.path,encoding='utf8') as f:
+            self.assertEqual(list(yaml.safe_load(f)['processes']),['!Demo.exe','Game #1.exe'])
+        self.assertEqual(len(self.app.doc.entries),2)
+
+    def test_batch_and_search(self):
+        doc=self.app.doc
+        with patch.object(doc,'_commit',wraps=doc._commit) as commit:
+            doc.add_many([f'Game{i}.exe' for i in range(45)]+['Game1.exe'],core.TEMPLATE_STANDARD)
+            commit.assert_called_once()
+        self.assertTrue(self.app.refresh_entries())
+        self.assertEqual(len(self.app._rule_widgets),7)
+        self.app.rules_search.set('Game12')
+        self.assertEqual(len(self.app._rule_widgets),1)
+        self.assertIsNone(self.app._rule_job)
+        self.app.rules_search.set('')
+        self.app.show_page('add')
+        self.assertIsNone(self.app._rule_job)
+        self.app.show_page('rules')
+        import time
+        end=time.monotonic()+6
+        while self.app._rule_job and time.monotonic()<end:
+            self.root.update()
+            time.sleep(.01)
+        self.assertEqual(len(self.app._rule_widgets),46)
+        row=self.app._rule_widgets[0][1]
+        self.app.messages.put(('processes',[dict(name='existing.exe',path='test.exe')]))
+        self.app._poll()
+        self.assertIs(self.app._rule_widgets[0][1],row)
+        self.assertEqual(row.icon_label.icon_key[1],'test.exe')
+        self.assertTrue(hasattr(row,'warning'))
+
+    def test_missing_service_and_backup(self):
+        with patch.object(core,'APP_DIR',self.tmp.name):
+            open(os.path.join(self.tmp.name,'Other.exe'),'wb').close()
+            self.assertIsNone(core.find_muter_exe())
+        self.assertNotEqual(self.app.doc.backup(),self.app.doc.backup())
+
+    def test_reload_error(self):
+        with open(self.path,'w') as f: f.write('processes: [')
+        with patch.object(self.root,'state',return_value='normal'):
+            self.app._tick()
+        self.assertIn('读取配置失败',self.app.notice.cget('text'))
+        self.assertIn('existing.exe',self.app.rules)
+
 
 class ProcessEnumerationTests(unittest.TestCase):
     def test_visible_window_owner_missing_from_enumeration_is_resolved(self):
